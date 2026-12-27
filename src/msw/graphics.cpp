@@ -34,6 +34,7 @@
 #endif
 
 #include "wx/stack.h"
+#include "wx/file.h"
 
 #include "wx/private/graphics.h"
 #include "wx/msw/wrapgdip.h"
@@ -45,6 +46,8 @@
 #include "wx/private/make_unique.h"
 
 #include <float.h> // for FLT_MAX, FLT_MIN
+
+#include <vector>
 
 wxGCC_WARNING_SUPPRESS(double-promotion)
 
@@ -1183,16 +1186,152 @@ wxGDIPlusBrushData::wxGDIPlusBrushData( wxGraphicsRenderer* renderer , const wxB
 
 #if wxUSE_PRIVATE_FONTS
 
+// This function is defined in src/msw/font.cpp.
+extern const wxArrayString& wxGetPrivateFontFileNames();
+
 namespace
 {
 
-std::unique_ptr<Gdiplus::PrivateFontCollection> gs_privateFonts;
-std::unique_ptr<Gdiplus::FontFamily[]> gs_pFontFamily;
+// A private font file made available to GDI+.
+//
+// Each file needs its own collection: if several files of the same family,
+// e.g. its regular and bold faces, are added to a single collection, GDI+ uses
+// the one added first for all the styles.
+struct wxGDIPlusPrivateFont
+{
+    // The order is important: families must be destroyed before the collection.
+    Gdiplus::PrivateFontCollection collection;
+    std::unique_ptr<Gdiplus::FontFamily[]> families;
+    int count = 0;
+
+    // Combination of FontStyleBold and FontStyleItalic.
+    int style = FontStyleRegular;
+};
+
+// The elements correspond to those of wxGetPrivateFontFileNames().
+std::vector<std::unique_ptr<wxGDIPlusPrivateFont>> gs_privateFonts;
+
+// Return the style of the font in the given file, as GDI+ doesn't provide any
+// way to get it. For a font collection, return the style of its first font.
+int wxGetFontFileStyle(const wxString& filename)
+{
+    wxLogNull noLog;
+
+    wxFile file(filename);
+    if ( !file.IsOpened() )
+        return FontStyleRegular;
+
+    const auto readAt = [&file](wxFileOffset pos, void* buf, size_t len)
+    {
+        return file.Seek(pos) == pos &&
+                file.Read(buf, len) == static_cast<ssize_t>(len);
+    };
+
+    const auto getU16 = [](const wxUint8* p)
+    {
+        return (wxUint32(p[0]) << 8) | p[1];
+    };
+
+    const auto getU32 = [getU16](const wxUint8* p)
+    {
+        return (getU16(p) << 16) | getU16(p + 2);
+    };
+
+    wxUint8 buf[16];
+    wxFileOffset start = 0;
+    if ( !readAt(start, buf, 16) )
+        return FontStyleRegular;
+
+    if ( memcmp(buf, "ttcf", 4) == 0 )
+    {
+        start = getU32(buf + 12);
+        if ( !readAt(start, buf, 12) )
+            return FontStyleRegular;
+    }
+
+    const unsigned numTables = getU16(buf + 4);
+    for ( unsigned n = 0; n < numTables; n++ )
+    {
+        if ( !readAt(start + 12 + 16*n, buf, 16) )
+            break;
+
+        if ( memcmp(buf, "head", 4) == 0 )
+        {
+            // The macStyle field is at offset 44 of this table.
+            if ( !readAt(wxFileOffset(getU32(buf + 8)) + 44, buf, 2) )
+                break;
+
+            const wxUint32 macStyle = getU16(buf);
+
+            int style = FontStyleRegular;
+            if ( macStyle & 1 )
+                style |= FontStyleBold;
+            if ( macStyle & 2 )
+                style |= FontStyleItalic;
+            return style;
+        }
+    }
+
+    return FontStyleRegular;
+}
+
+// Return the private font family with the given name best suited for the given
+// style or null if there is none.
+Gdiplus::FontFamily* wxFindPrivateFontFamily(const wxString& name, int style)
+{
+    // Fonts can be added at any time, so check for the new ones.
+    const wxArrayString& filenames = wxGetPrivateFontFileNames();
+    for ( size_t n = gs_privateFonts.size(); n < filenames.size(); n++ )
+    {
+        auto font = std::make_unique<wxGDIPlusPrivateFont>();
+        if ( font->collection.AddFontFile(filenames[n].wc_str()) == Ok )
+        {
+            const int count = font->collection.GetFamilyCount();
+            if ( count > 0 )
+            {
+                font->families.reset(new Gdiplus::FontFamily[count]);
+                font->collection.GetFamilies(count, font->families.get(), &font->count);
+                font->style = wxGetFontFileStyle(filenames[n]);
+            }
+        }
+
+        gs_privateFonts.push_back(std::move(font));
+    }
+
+    style &= FontStyleBold | FontStyleItalic;
+
+    Gdiplus::FontFamily* best = nullptr;
+    int bestScore = 0;
+    for ( const auto& font : gs_privateFonts )
+    {
+        // GDI+ can synthesize the missing bold and italic styles, but can't
+        // remove those that the font has, so avoid the latter most of all.
+        const int extra = font->style & ~style;
+        const int missing = style & ~font->style;
+        const int score = 1 + (extra & FontStyleItalic ? 8 : 0)
+                            + (extra & FontStyleBold ? 4 : 0)
+                            + (missing & FontStyleItalic ? 2 : 0)
+                            + (missing & FontStyleBold ? 1 : 0);
+        if ( best && score >= bestScore )
+            continue;
+
+        for ( int n = 0; n < font->count; n++ )
+        {
+            wchar_t familyName[LF_FACESIZE];
+            if ( font->families[n].GetFamilyName(familyName) == Ok &&
+                    name == familyName )
+            {
+                best = &font->families[n];
+                bestScore = score;
+                break;
+            }
+        }
+    }
+
+    return best;
+}
 
 } // anonymous namespace
-
-// This function is defined in src/msw/font.cpp.
-extern const wxArrayString& wxGetPrivateFontFileNames();
 
 #endif // wxUSE_PRIVATE_FONTS
 
@@ -1209,32 +1348,14 @@ wxGDIPlusFontData::Init(const wxString& name,
 #if wxUSE_PRIVATE_FONTS
     // If the user has registered any private fonts, they should be used in
     // preference to any system-wide ones.
+    //
+    // Store pointer to the cached FontFamily to avoid calling Font::GetFamily()
+    // for private font because calling this method apparently is messing up something
+    // in the array of font families.
     m_font = nullptr;
-    m_privateFontFamily = nullptr;
-    if ( gs_privateFonts )
-    {
-        const int count = gs_privateFonts->GetFamilyCount();
-
-        // We should find all the families, i.e. "found" should be "count".
-        int found = 0;
-        gs_privateFonts->GetFamilies(count, gs_pFontFamily.get(), &found);
-
-        for ( int j = 0 ; j < found; j++ )
-        {
-            wchar_t familyName[LF_FACESIZE];
-            Status rc = gs_pFontFamily[j].GetFamilyName(familyName);
-            if ( rc == Ok && name == familyName )
-            {
-                // Store reference to the cached FontFamily to avoid calling Font::GetFamily()
-                // for private font because calling this method apparently is messing up something
-                // in the array of font families (m_privateFontFamily).
-                m_privateFontFamily = &gs_pFontFamily[j];
-                m_font = std::make_unique<Font>(m_privateFontFamily, sizeInPixels, style, UnitPixel);
-
-                break;
-            }
-        }
-    }
+    m_privateFontFamily = wxFindPrivateFontFamily(name, style);
+    if ( m_privateFontFamily )
+        m_font = std::make_unique<Font>(m_privateFontFamily, sizeInPixels, style, UnitPixel);
 
     if ( !m_font )
 #endif // wxUSE_PRIVATE_FONTS
@@ -2652,23 +2773,6 @@ void wxGDIPlusRenderer::Load()
     {
         wxLogTrace("gdiplus", "successfully initialized GDI+");
         m_loaded = 1;
-
-#if wxUSE_PRIVATE_FONTS
-        // Make private fonts available to GDI+, if any.
-        const wxArrayString& privateFonts = wxGetPrivateFontFileNames();
-        const size_t n = privateFonts.size();
-        if ( n )
-        {
-            gs_privateFonts = std::make_unique<Gdiplus::PrivateFontCollection>();
-            for ( size_t i = 0 ; i < n; i++ )
-            {
-                const wxString& fname = privateFonts[i];
-                gs_privateFonts->AddFontFile(fname.wc_str());
-            }
-
-            gs_pFontFamily.reset(new Gdiplus::FontFamily[n]);
-        }
-#endif // wxUSE_PRIVATE_FONTS
     }
     else
     {
@@ -2682,11 +2786,7 @@ void wxGDIPlusRenderer::Unload()
     if ( m_gditoken )
     {
 #if wxUSE_PRIVATE_FONTS
-        if ( gs_privateFonts )
-        {
-            gs_privateFonts.reset();
-            gs_pFontFamily.reset();
-        }
+        gs_privateFonts.clear();
 #endif // wxUSE_PRIVATE_FONTS
 
         GdiplusShutdown(m_gditoken);
